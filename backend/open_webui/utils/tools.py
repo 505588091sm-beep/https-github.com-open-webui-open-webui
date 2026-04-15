@@ -93,6 +93,7 @@ from open_webui.tools.builtin import (
     list_automations,
     toggle_automation,
     delete_automation,
+    upload_file_to_terminal,
 )
 
 import copy
@@ -552,6 +553,11 @@ async def get_builtin_tools(
             [create_automation, update_automation, list_automations, toggle_automation, delete_automation]
         )
 
+    # Terminal tools - upload files to connected terminal server
+    terminal_id = (extra_params.get('__metadata__') or {}).get('terminal_id')
+    if is_builtin_tool_enabled('terminal') and terminal_id:
+        builtin_functions.append(upload_file_to_terminal)
+
     for func in builtin_functions:
         callable = await get_async_tool_function_and_apply_extra_params(
             func,
@@ -564,6 +570,7 @@ async def get_builtin_tools(
                 '__chat_id__': extra_params.get('__chat_id__'),
                 '__message_id__': extra_params.get('__message_id__'),
                 '__model_knowledge__': model_knowledge,
+                '__oauth_token__': extra_params.get('__oauth_token__'),
             },
         )
 
