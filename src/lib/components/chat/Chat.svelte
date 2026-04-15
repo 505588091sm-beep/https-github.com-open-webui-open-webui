@@ -169,6 +169,10 @@
 
 	let taskIds = null;
 
+	// Resume-protocol state. Off-message so it doesn't leak into `history`.
+	const resumeSeqByMessageId = new Map(); // highest seq applied
+	const resumeQueueByMessageId = new Map(); // live frames buffered during replay
+
 	// Chat Input
 	let prompt = '';
 	let chatFiles = [];
@@ -447,6 +451,32 @@
 			let message = history.messages[event.message_id];
 
 			if (message) {
+				// Buffer live frames during replay; _replayed frames skip
+				// the fence. Call-style events that carry an ack callback
+				// ALSO skip the fence — the server is waiting on the ack
+				// and buffering could exceed WEBSOCKET_EVENT_CALLER_TIMEOUT
+				// (up to RESUME_FENCE_TIMEOUT_MS of delay). Ack events
+				// don't carry seq and don't mutate streamed content, so
+				// bypassing is safe against the original replay race.
+				const queue = resumeQueueByMessageId.get(event.message_id);
+				if (queue && !event?._replayed && !cb) {
+					queue.push({ event, cb });
+					return;
+				}
+
+				// Dedupe check only — advance lastSeq at the end of the
+				// handler, not here. If a downstream handler throws (e.g.,
+				// chat:tags fetch fails), leaving lastSeq unchanged lets
+				// a subsequent replay retry that seq instead of silently
+				// skipping it.
+				const incomingSeq = typeof event?.seq === 'number' ? event.seq : null;
+				if (incomingSeq !== null) {
+					const lastSeq = resumeSeqByMessageId.get(event.message_id) ?? 0;
+					if (incomingSeq <= lastSeq) {
+						return;
+					}
+				}
+
 				const type = event?.data?.type ?? null;
 				const data = event?.data?.data ?? null;
 
@@ -601,10 +631,175 @@
 				}
 
 				history.messages[event.message_id] = message;
+
+				// Handler completed without throwing — safe to commit the
+				// seq now. Use max() against the current value so a
+				// concurrent higher-seq handler that committed during our
+				// awaits doesn't get clobbered.
+				if (incomingSeq !== null) {
+					const current = resumeSeqByMessageId.get(event.message_id) ?? 0;
+					if (incomingSeq > current) {
+						resumeSeqByMessageId.set(event.message_id, incomingSeq);
+					}
+				}
 			}
 		} else {
 			// Non-active chat completion: queue stays in the global store.
 			// navigateHandler will process it when the user returns to that chat.
+		}
+	};
+
+	// Fallback timer in case the replay ack never arrives. 5s balances:
+	// a legitimately slow Redis XRANGE at RESUME_STREAM_READ_TIMEOUT_SEC
+	// (1s default), versus how long the UI should hold live frames if
+	// a peer backend silently drops the request (mixed-version rollout,
+	// handler not registered, etc).
+	const RESUME_FENCE_TIMEOUT_MS = 5000;
+	const resumeFenceTimerByMessageId = new Map();
+	// Active request_id per message — lets us ignore stale replay
+	// responses from superseded requests (reconnect churn).
+	const resumeActiveRequestIdByMessageId = new Map();
+
+	// Drop fence + timer without flushing (lifecycle transitions).
+	const dropResumeFence = (messageId) => {
+		const timer = resumeFenceTimerByMessageId.get(messageId);
+		if (timer) {
+			clearTimeout(timer);
+			resumeFenceTimerByMessageId.delete(messageId);
+		}
+		resumeQueueByMessageId.delete(messageId);
+		resumeActiveRequestIdByMessageId.delete(messageId);
+	};
+
+	// Drop fence AND flush buffered events (happy path + timeout).
+	// Swap the queue array out for an empty one each batch so live frames
+	// arriving during an await keep buffering (into the fresh empty
+	// array that's still in the map) instead of racing ahead. Iterate
+	// the captured batch linearly, then loop until no new frames came
+	// in. O(N) drain instead of O(N²) from shift().
+	const clearResumeFence = async (messageId) => {
+		const timer = resumeFenceTimerByMessageId.get(messageId);
+		if (timer) {
+			clearTimeout(timer);
+			resumeFenceTimerByMessageId.delete(messageId);
+		}
+		if (!resumeQueueByMessageId.has(messageId)) return;
+		while (true) {
+			const batch = resumeQueueByMessageId.get(messageId);
+			if (!batch || batch.length === 0) break;
+			resumeQueueByMessageId.set(messageId, []);
+			for (const item of batch) {
+				const event = item?.event;
+				const cb = item?.cb;
+				if (event && typeof event === 'object') {
+					event._replayed = true;
+				}
+				try {
+					await chatEventHandler(event, cb);
+				} catch (e) {
+					console.error('resume fence flush error', e);
+				}
+			}
+		}
+		resumeQueueByMessageId.delete(messageId);
+		resumeActiveRequestIdByMessageId.delete(messageId);
+	};
+
+	const requestResumeForMessage = (message) => {
+		if (!message || !message.id || message.done) return;
+		if (!$socket || !$socket.connected) return;
+		// Don't stack resume requests. If a fence already exists for
+		// this message, an earlier request is in flight (or will be
+		// resolved by its fallback timer). Stacking would reset the
+		// timer on every reconnect and, under mixed-version deployments
+		// where an old backend doesn't echo request_id, leave the fence
+		// stuck with request_ids that never match.
+		if (resumeQueueByMessageId.has(message.id)) return;
+		resumeQueueByMessageId.set(message.id, []);
+		const existingTimer = resumeFenceTimerByMessageId.get(message.id);
+		if (existingTimer) clearTimeout(existingTimer);
+		resumeFenceTimerByMessageId.set(
+			message.id,
+			setTimeout(() => {
+				console.warn('resume-stream fence timed out for', message.id);
+				clearResumeFence(message.id).catch((e) =>
+					console.error('resume fence timeout flush failed', e)
+				);
+			}, RESUME_FENCE_TIMEOUT_MS)
+		);
+		const requestId =
+			typeof crypto !== 'undefined' && crypto.randomUUID
+				? crypto.randomUUID()
+				: `${message.id}-${Date.now()}-${Math.random()}`;
+		resumeActiveRequestIdByMessageId.set(message.id, requestId);
+		$socket.emit('resume-stream', {
+			chat_id: $chatId,
+			message_id: message.id,
+			request_id: requestId,
+			last_seq: resumeSeqByMessageId.get(message.id) ?? 0
+		});
+	};
+
+	const onResumeStreamReplay = async (payload) => {
+		const messageId = payload?.message_id;
+		if (!messageId) return;
+		// Drop stale replies. If an active request_id is set for this
+		// message, require an exact match — a reply without a request_id,
+		// or with a mismatched one, belongs to a superseded request and
+		// must not clear the active fence.
+		const expected = resumeActiveRequestIdByMessageId.get(messageId);
+		if (expected && payload?.request_id !== expected) {
+			return;
+		}
+		// Don't delete the active request_id here: a NEWER request could
+		// start during replay and set its own id. The finally below only
+		// clears the fence if we're still the active request; if a newer
+		// request has taken over, let its own lifecycle handle cleanup.
+		const ownRequestId = payload?.request_id;
+		if (payload?.truncated) {
+			// Replay omitted older entries that wouldn't fit in the Socket.IO
+			// buffer. The final done checkpoint reconciles most content;
+			// non-DB-backed side-channel events (sources/embeds) may be
+			// missing until a full chat reload.
+			console.warn('resume-stream replay truncated for', messageId);
+		}
+		const envelopes = Array.isArray(payload?.envelopes) ? payload.envelopes : [];
+		try {
+			for (const envelope of envelopes) {
+				if (!envelope || typeof envelope !== 'object') continue;
+				envelope._replayed = true;
+				try {
+					await chatEventHandler(envelope);
+				} catch (e) {
+					// Per-envelope catch so one bad frame doesn't abort
+					// the rest of the replay batch and silently lose the
+					// envelopes that come after it.
+					console.error('resume replay envelope error', e);
+				}
+			}
+		} finally {
+			const current = resumeActiveRequestIdByMessageId.get(messageId);
+			if (current === ownRequestId || current == null) {
+				await clearResumeFence(messageId);
+			}
+		}
+	};
+
+	const dropAllResumeFences = () => {
+		for (const messageId of [...resumeQueueByMessageId.keys()]) {
+			dropResumeFence(messageId);
+		}
+	};
+
+	// Iterate all in-flight assistants so arena siblings aren't missed.
+	// Strict `done === false` so legacy messages with a missing `done`
+	// field don't get fanned out as unnecessary resume requests.
+	const requestResumeForAllInProgress = () => {
+		if (!history?.messages) return;
+		for (const message of Object.values(history.messages)) {
+			if (message && message.role === 'assistant' && message.done === false) {
+				requestResumeForMessage(message);
+			}
 		}
 	};
 
@@ -699,6 +894,12 @@
 		console.log('mounted');
 		window.addEventListener('message', onMessageHandler);
 		$socket?.on('events', chatEventHandler);
+
+		// Resume any in-flight streams on reconnect.
+		$socket?.on('connect', requestResumeForAllInProgress);
+		$socket?.on('resume-stream:replay', onResumeStreamReplay);
+		// Clean slate on reconnect so stale timers don't fire across runs.
+		$socket?.on('disconnect', dropAllResumeFences);
 
 		$audioQueue?.destroy();
 
@@ -816,6 +1017,10 @@
 				selectedFolderSubscribe();
 				window.removeEventListener('message', onMessageHandler);
 				$socket?.off('events', chatEventHandler);
+				$socket?.off('connect', requestResumeForAllInProgress);
+				$socket?.off('resume-stream:replay', onResumeStreamReplay);
+				$socket?.off('disconnect', dropAllResumeFences);
+				dropAllResumeFences();
 				audioQueueInstance?.destroy();
 				audioQueue.set(null);
 			} catch (e) {
@@ -1078,6 +1283,9 @@
 
 	const initNewChat = async () => {
 		console.log('initNewChat');
+		resumeSeqByMessageId.clear();
+		dropAllResumeFences();
+
 		if ($user?.role !== 'admin' && $user?.permissions?.chat?.temporary_enforced) {
 			await temporaryChatEnabled.set(true);
 		}
@@ -1315,6 +1523,9 @@
 	const loadChat = async () => {
 		chatId.set(chatIdProp);
 
+		resumeSeqByMessageId.clear();
+		dropAllResumeFences();
+
 		if ($temporaryChatEnabled) {
 			temporaryChatEnabled.set(false);
 		}
@@ -1381,6 +1592,15 @@
 				if (taskRes) {
 					taskIds = taskRes.task_ids;
 				}
+
+				// Request resume BEFORE marking messages done. The
+				// interrupted-generation heuristic below flips `done=true`
+				// when getTaskIdsByChatId returns empty/null, which can
+				// happen on API failure too; asking for resume first lets
+				// us recover when the stream is actually still alive.
+				// Server replies empty if no log exists, so a spurious
+				// request costs one round trip.
+				requestResumeForAllInProgress();
 
 				// If no active tasks and current message is incomplete, generation was interrupted
 				const currentMessage = history.currentId ? history.messages[history.currentId] : null;
