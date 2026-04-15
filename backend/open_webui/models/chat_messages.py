@@ -464,8 +464,12 @@ class ChatMessageTable:
         async with get_async_db_context(db) as db:
             from open_webui.models.groups import GroupMember
 
-            stmt = select(ChatMessage.user_id, func.count(ChatMessage.id).label('count')).filter(
-                ~ChatMessage.user_id.like('shared-%')
+            stmt = (
+                select(ChatMessage.user_id, func.count(ChatMessage.id).label('count'))
+                .filter(
+                    ChatMessage.role == 'assistant',
+                    ~ChatMessage.user_id.like('shared-%'),
+                )
             )
 
             if start_date:
