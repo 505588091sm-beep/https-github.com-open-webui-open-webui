@@ -1,3 +1,4 @@
+import codecs
 import copy
 import time
 import logging
@@ -2764,20 +2765,13 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
 
 async def get_event_emitter_and_caller(metadata):
+    # Requires session_id so API callers without a WS session take the
+    # body-streaming fallback; DB/outlet gated independently downstream.
     event_emitter = None
     event_caller = None
-
-    # event_emitter only needs user_id + chat_id + message_id.
-    # It broadcasts to user:{user_id} room AND persists to DB,
-    # so it works for backend-initiated calls (automations, API).
-    if metadata.get('chat_id') and metadata.get('message_id'):
-        event_emitter = await get_event_emitter(metadata)
-
-    # event_caller needs session_id — it calls back to a specific
-    # websocket session (used by direct tools, pyodide code interpreter).
     if metadata.get('session_id') and metadata.get('chat_id') and metadata.get('message_id'):
+        event_emitter = await get_event_emitter(metadata)
         event_caller = await get_event_call(metadata)
-
     return event_emitter, event_caller
 
 
@@ -2856,6 +2850,18 @@ async def get_system_oauth_token(request, user):
     except Exception as e:
         log.error(f'Error getting OAuth token: {e}')
     return oauth_token
+
+
+async def _noop_event_emitter(event_data):
+    return None
+
+
+async def _run_background_tasks(ctx):
+    bg_ctx = ctx if ctx.get('event_emitter') else {**ctx, 'event_emitter': _noop_event_emitter}
+    try:
+        await background_tasks_handler(bg_ctx)
+    except Exception as e:
+        log.debug(f'background_tasks_handler error: {e}')
 
 
 async def background_tasks_handler(ctx):
@@ -3068,9 +3074,9 @@ async def outlet_filter_handler(ctx):
     Persists outlet-modified content to DB and emits a chat:outlet event
     so the frontend can sync its in-memory state.
 
-    For temp chats (local: prefix), messages are built from form_data
-    plus the assistant response message stored in ctx['assistant_message'],
-    since temp chats have no DB-persisted history.
+    For temp chats (local: prefix) and API callers without a persisted
+    chat_id / message_id, messages are built from form_data plus the
+    assistant response message stored in ctx['assistant_message'].
     """
     request = ctx['request']
     user = ctx['user']
@@ -3082,17 +3088,15 @@ async def outlet_filter_handler(ctx):
     chat_id = metadata.get('chat_id', '')
     message_id = metadata.get('message_id')
 
-    if not chat_id or not message_id:
-        return
-
-    is_temp_chat = chat_id.startswith('local:')
+    is_temp_chat = not chat_id or chat_id.startswith('local:') or not message_id
 
     try:
         messages_map = None
 
         if is_temp_chat:
-            # Temp chats have no DB record — build message list from
-            # the in-memory form_data plus the assistant response.
+            effective_chat_id = chat_id or f'local:{uuid4()}'
+            effective_message_id = message_id or str(uuid4())
+
             form_messages = ctx.get('form_data', {}).get('messages', [])
             assistant_message = ctx.get('assistant_message', {})
 
@@ -3102,16 +3106,18 @@ async def outlet_filter_handler(ctx):
                     'content': m.get('content', ''),
                 }
                 for m in form_messages
+                if isinstance(m, dict)
             ]
 
-            # Append the full assistant message (content, output, usage, etc.)
             if assistant_message:
                 message_list.append({
-                    'id': message_id,
+                    'id': effective_message_id,
                     'role': 'assistant',
                     **assistant_message,
                 })
         else:
+            effective_chat_id = chat_id
+            effective_message_id = message_id
             messages_map = await Chats.get_messages_map_by_chat_id(chat_id)
             if not messages_map:
                 return
@@ -3138,9 +3144,9 @@ async def outlet_filter_handler(ctx):
                 for m in message_list
             ],
             'filter_ids': metadata.get('filter_ids', []),
-            'chat_id': chat_id,
+            'chat_id': effective_chat_id,
             'session_id': metadata.get('session_id'),
-            'id': message_id,
+            'id': effective_message_id,
         }
 
         # Pipeline outlet filters
@@ -3213,18 +3219,21 @@ async def non_streaming_chat_response_handler(response, ctx):
     if response_data is None:
         return response
 
-    if event_emitter:
-        try:
-            if 'error' in response_data:
-                error = response_data.get('error')
+    chat_id = metadata.get('chat_id') or ''
+    is_persisted_chat = bool(chat_id) and not chat_id.startswith('local:')
 
-                if isinstance(error, dict):
-                    error = error.get('detail', error)
-                else:
-                    error = str(error)
+    try:
+        if 'error' in response_data:
+            error = response_data.get('error')
 
-                log.error('Provider returned error (non-streaming): %s', error)
+            if isinstance(error, dict):
+                error = error.get('detail', error)
+            else:
+                error = str(error)
 
+            log.error('Provider returned error (non-streaming): %s', error)
+
+            if is_persisted_chat and metadata.get('message_id'):
                 await Chats.upsert_message_to_chat_by_id_and_message_id(
                     metadata['chat_id'],
                     metadata['message_id'],
@@ -3232,51 +3241,55 @@ async def non_streaming_chat_response_handler(response, ctx):
                         'error': {'content': error},
                     },
                 )
-                if isinstance(error, str) or isinstance(error, dict):
-                    await event_emitter(
-                        {
-                            'type': 'chat:message:error',
-                            'data': {'error': {'content': error}},
-                        }
-                    )
-
-            if 'selected_model_id' in response_data:
-                await Chats.upsert_message_to_chat_by_id_and_message_id(
-                    metadata['chat_id'],
-                    metadata['message_id'],
+            if event_emitter and (isinstance(error, str) or isinstance(error, dict)):
+                await event_emitter(
                     {
-                        'selectedModelId': response_data['selected_model_id'],
-                    },
+                        'type': 'chat:message:error',
+                        'data': {'error': {'content': error}},
+                    }
                 )
 
-            choices = response_data.get('choices', [])
-            if choices and choices[0].get('message', {}).get('content'):
-                content = response_data['choices'][0]['message']['content']
+        if 'selected_model_id' in response_data and is_persisted_chat and metadata.get('message_id'):
+            await Chats.upsert_message_to_chat_by_id_and_message_id(
+                metadata['chat_id'],
+                metadata['message_id'],
+                {
+                    'selectedModelId': response_data['selected_model_id'],
+                },
+            )
 
-                if content:
+        choices = response_data.get('choices', [])
+        if choices and choices[0].get('message', {}).get('content'):
+            content = response_data['choices'][0]['message']['content']
+
+            if content:
+                # Use output from backend if provided (OR-compliant backends),
+                # otherwise generate from response content
+                response_output = response_data.get('output')
+                if not response_output:
+                    response_output = [
+                        {
+                            'type': 'message',
+                            'id': output_id('msg'),
+                            'status': 'completed',
+                            'role': 'assistant',
+                            'content': [{'type': 'output_text', 'text': content}],
+                        }
+                    ]
+
+                usage = normalize_usage(response_data.get('usage', {}) or {})
+
+                title = None
+                if is_persisted_chat:
+                    title = await Chats.get_chat_title_by_id(metadata['chat_id'])
+
+                if event_emitter:
                     await event_emitter(
                         {
                             'type': 'chat:completion',
                             'data': response_data,
                         }
                     )
-
-                    title = await Chats.get_chat_title_by_id(metadata['chat_id'])
-
-                    # Use output from backend if provided (OR-compliant backends),
-                    # otherwise generate from response content
-                    response_output = response_data.get('output')
-                    if not response_output:
-                        response_output = [
-                            {
-                                'type': 'message',
-                                'id': output_id('msg'),
-                                'status': 'completed',
-                                'role': 'assistant',
-                                'content': [{'type': 'output_text', 'text': content}],
-                            }
-                        ]
-
                     await event_emitter(
                         {
                             'type': 'chat:completion',
@@ -3289,9 +3302,7 @@ async def non_streaming_chat_response_handler(response, ctx):
                         }
                     )
 
-                    # Save message in the database
-                    usage = normalize_usage(response_data.get('usage', {}) or {})
-
+                if is_persisted_chat and metadata.get('message_id'):
                     await Chats.upsert_message_to_chat_by_id_and_message_id(
                         metadata['chat_id'],
                         metadata['message_id'],
@@ -3320,23 +3331,20 @@ async def non_streaming_chat_response_handler(response, ctx):
                                 },
                             )
 
-                    await background_tasks_handler(ctx)
-                    ctx['assistant_message'] = {
-                        'content': content,
-                        'output': response_output,
-                        **({'usage': usage} if usage else {}),
-                    }
-                    await outlet_filter_handler(ctx)
+                if metadata.get('chat_id'):
+                    await _run_background_tasks(ctx)
 
-            response = build_response_object(response, merge_events_into_response(response_data, events))
-        except Exception as e:
-            log.debug(f'Error occurred while processing request: {e}')
-            pass
+                ctx['assistant_message'] = {
+                    'content': content,
+                    'output': response_output,
+                    **({'usage': usage} if usage else {}),
+                }
+                await outlet_filter_handler(ctx)
 
-        return response
-
-    if isinstance(response, dict):
-        response = merge_events_into_response(response_data, events)
+        response = build_response_object(response, merge_events_into_response(response_data, events))
+    except Exception as e:
+        log.debug(f'Error occurred while processing request: {e}')
+        pass
 
     return response
 
@@ -4880,10 +4888,117 @@ async def streaming_chat_response_handler(response, ctx):
         return await response_handler(response, events)
 
     else:
-        # Fallback to the original response
+        # Fallback: forward upstream body to the caller and accumulate
+        # chunks to fire outlet after completion (API callers w/o WS).
+        content_type = response.headers.get('Content-Type', '')
+        is_ndjson = 'application/x-ndjson' in content_type
+
         async def stream_wrapper(original_generator, events):
+            accumulated_content = ''
+            accumulated_usage = None
+            # Snapshot content (choices[].message.content,
+            # response.completed.output). Used only if the delta path
+            # produced nothing, so mixed-shape streams don't double-count.
+            terminal_content = ''
+            accumulate_buffer = ''
+            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+
             def wrap_item(item):
-                return f'data: {item}\n\n'
+                return f'{item}\n' if is_ndjson else f'data: {item}\n\n'
+
+            def _parse_line(line):
+                nonlocal accumulated_content, accumulated_usage, terminal_content
+                line = line.strip()
+                if not line:
+                    return
+                if line.startswith('data:'):
+                    payload = line[5:].lstrip()
+                    if not payload or payload == '[DONE]':
+                        return
+                elif line.startswith('{') or line.startswith('['):
+                    payload = line
+                else:
+                    return
+                try:
+                    chunk = json.loads(payload)
+                except Exception:
+                    return
+                if not isinstance(chunk, dict):
+                    return
+                # Chat Completions: delta.content (stream) or message.content (snapshot).
+                choices = chunk.get('choices')
+                for choice in choices if isinstance(choices, list) else []:
+                    if not isinstance(choice, dict):
+                        continue
+                    delta = choice.get('delta')
+                    if isinstance(delta, dict):
+                        delta_content = delta.get('content')
+                        if isinstance(delta_content, str) and delta_content:
+                            accumulated_content += delta_content
+                    else:
+                        msg = choice.get('message')
+                        if isinstance(msg, dict):
+                            msg_content = msg.get('content')
+                            if isinstance(msg_content, str) and msg_content:
+                                terminal_content = msg_content
+                # Responses-API: top-level delta (stream) + response.completed (snapshot).
+                delta = chunk.get('delta')
+                if isinstance(delta, str):
+                    accumulated_content += delta
+                elif isinstance(delta, dict):
+                    text = delta.get('text') or delta.get('content')
+                    if isinstance(text, str):
+                        accumulated_content += text
+                if chunk.get('type') == 'response.completed':
+                    resp = chunk.get('response')
+                    if isinstance(resp, dict):
+                        parts = []
+                        for item in resp.get('output') or []:
+                            if not isinstance(item, dict):
+                                continue
+                            for block in item.get('content') or []:
+                                if isinstance(block, dict):
+                                    text = block.get('text')
+                                    if isinstance(text, str):
+                                        parts.append(text)
+                        if parts:
+                            terminal_content = ''.join(parts)
+                        if isinstance(resp.get('usage'), dict):
+                            accumulated_usage = resp['usage']
+                usage = chunk.get('usage')
+                if isinstance(usage, dict):
+                    accumulated_usage = usage
+
+            def accumulate(raw_bytes):
+                nonlocal accumulate_buffer
+                if isinstance(raw_bytes, bytes):
+                    try:
+                        raw = decoder.decode(raw_bytes)
+                    except Exception:
+                        return
+                elif isinstance(raw_bytes, str):
+                    raw = raw_bytes
+                else:
+                    return
+                if not raw:
+                    return
+                accumulate_buffer += raw
+                parts = accumulate_buffer.split('\n')
+                accumulate_buffer = parts[-1]
+                for line in parts[:-1]:
+                    _parse_line(line)
+
+            def flush_accumulate_buffer():
+                nonlocal accumulate_buffer
+                try:
+                    tail = decoder.decode(b'', final=True)
+                    if tail:
+                        accumulate_buffer += tail
+                except Exception:
+                    pass
+                if accumulate_buffer:
+                    _parse_line(accumulate_buffer)
+                    accumulate_buffer = ''
 
             for event in events:
                 event, _ = await process_filter_functions(
@@ -4907,7 +5022,67 @@ async def streaming_chat_response_handler(response, ctx):
                 )
 
                 if data:
+                    accumulate(data)
                     yield data
+
+            # Stream complete — persist final message and fire outlet.
+            try:
+                flush_accumulate_buffer()
+                if not accumulated_content and terminal_content:
+                    accumulated_content = terminal_content
+
+                output = (
+                    [
+                        {
+                            'type': 'message',
+                            'id': output_id('msg'),
+                            'status': 'completed',
+                            'role': 'assistant',
+                            'content': [{'type': 'output_text', 'text': accumulated_content}],
+                        }
+                    ]
+                    if accumulated_content
+                    else []
+                )
+
+                normalized_usage = (
+                    normalize_usage(accumulated_usage) if isinstance(accumulated_usage, dict) else None
+                )
+
+                fallback_chat_id = metadata.get('chat_id')
+                fallback_message_id = metadata.get('message_id')
+                fallback_is_persisted = (
+                    bool(fallback_chat_id)
+                    and bool(fallback_message_id)
+                    and not fallback_chat_id.startswith('local:')
+                )
+                if fallback_is_persisted:
+                    try:
+                        await Chats.upsert_message_to_chat_by_id_and_message_id(
+                            fallback_chat_id,
+                            fallback_message_id,
+                            {
+                                'done': True,
+                                'role': 'assistant',
+                                'content': accumulated_content,
+                                'output': output,
+                                **({'usage': normalized_usage} if normalized_usage else {}),
+                            },
+                        )
+                    except Exception as e:
+                        log.debug(f'Error persisting streamed message in fallback: {e}')
+
+                if fallback_chat_id:
+                    await _run_background_tasks(ctx)
+
+                ctx['assistant_message'] = {
+                    'content': accumulated_content,
+                    'output': output,
+                    **({'usage': normalized_usage} if normalized_usage else {}),
+                }
+                await outlet_filter_handler(ctx)
+            except Exception as e:
+                log.debug(f'Error running outlet in fallback stream: {e}')
 
         return StreamingResponse(
             stream_wrapper(response.body_iterator, events),
